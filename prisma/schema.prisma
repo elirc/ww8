@@ -1,0 +1,184 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum UserRole {
+  ADMIN
+  OPS
+  REVIEWER
+  VIEWER
+}
+
+enum DocumentStatus {
+  UPLOADED
+  PROCESSING
+  READY_FOR_REVIEW
+  APPROVED
+  EXPORTED
+  FAILED
+}
+
+enum ExtractionJobStatus {
+  QUEUED
+  RUNNING
+  SUCCEEDED
+  FAILED
+  CANCELLED
+}
+
+enum ExtractionVersionSource {
+  AUTOMATED
+  MANUAL_CORRECTION
+}
+
+enum ExtractionVersionStatus {
+  DRAFT
+  APPROVED
+  SUPERSEDED
+}
+
+enum ExportDestination {
+  ERP_JSON
+  DATA_WAREHOUSE_CSV
+}
+
+enum ExportRunStatus {
+  PENDING
+  SUCCEEDED
+  FAILED
+}
+
+model User {
+  id               String              @id @default(cuid())
+  email            String              @unique
+  name             String
+  passwordHash     String
+  role             UserRole
+  sessions         Session[]
+  uploadedDocs     Document[]          @relation("DocumentUploadedBy")
+  requestedJobs    ExtractionJob[]     @relation("ExtractionRequestedBy")
+  createdVersions  ExtractionVersion[] @relation("VersionCreatedBy")
+  reviewedVersions ExtractionVersion[] @relation("VersionReviewedBy")
+  exportRuns       ExportRun[]         @relation("ExportRequestedBy")
+  auditLogs        AuditLog[]
+  createdAt        DateTime            @default(now())
+  updatedAt        DateTime            @updatedAt
+}
+
+model Session {
+  id        String   @id @default(cuid())
+  tokenHash String   @unique
+  expiresAt DateTime
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now())
+  revokedAt DateTime?
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+model Document {
+  id                 String              @id @default(cuid())
+  title              String
+  sourceFilename     String
+  mimeType           String
+  storagePath        String
+  status             DocumentStatus
+  uploadedById       String
+  uploadedBy         User                @relation("DocumentUploadedBy", fields: [uploadedById], references: [id], onDelete: Restrict)
+  extractionJobs     ExtractionJob[]
+  extractionVersions ExtractionVersion[]
+  exportRuns         ExportRun[]
+  auditLogs          AuditLog[]
+  createdAt          DateTime            @default(now())
+  updatedAt          DateTime            @updatedAt
+
+  @@index([uploadedById, createdAt])
+  @@index([status, createdAt])
+}
+
+model ExtractionJob {
+  id               String             @id @default(cuid())
+  documentId       String
+  document         Document           @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  status           ExtractionJobStatus
+  requestedById    String
+  requestedBy      User               @relation("ExtractionRequestedBy", fields: [requestedById], references: [id], onDelete: Restrict)
+  extractorVersion String
+  attempts         Int                @default(0)
+  startedAt        DateTime?
+  completedAt      DateTime?
+  errorMessage     String?
+  outputVersions   ExtractionVersion[]
+  createdAt        DateTime           @default(now())
+  updatedAt        DateTime           @updatedAt
+
+  @@index([documentId, createdAt])
+  @@index([status, createdAt])
+}
+
+model ExtractionVersion {
+  id              String                  @id @default(cuid())
+  documentId      String
+  document        Document                @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  extractionJobId String?
+  extractionJob   ExtractionJob?          @relation(fields: [extractionJobId], references: [id], onDelete: SetNull)
+  parentVersionId String?
+  parentVersion   ExtractionVersion?      @relation("VersionLineage", fields: [parentVersionId], references: [id], onDelete: SetNull)
+  childVersions   ExtractionVersion[]     @relation("VersionLineage")
+  versionNumber   Int
+  source          ExtractionVersionSource
+  status          ExtractionVersionStatus
+  schemaName      String
+  extractedData   Json
+  createdById     String
+  createdBy       User                    @relation("VersionCreatedBy", fields: [createdById], references: [id], onDelete: Restrict)
+  reviewedById    String?
+  reviewedBy      User?                   @relation("VersionReviewedBy", fields: [reviewedById], references: [id], onDelete: SetNull)
+  reviewedAt      DateTime?
+  exportRuns      ExportRun[]
+  createdAt       DateTime                @default(now())
+
+  @@unique([documentId, versionNumber])
+  @@index([documentId, status, versionNumber])
+}
+
+model ExportRun {
+  id                  String            @id @default(cuid())
+  documentId          String
+  document            Document          @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  extractionVersionId String
+  extractionVersion   ExtractionVersion @relation(fields: [extractionVersionId], references: [id], onDelete: Restrict)
+  destination         ExportDestination
+  status              ExportRunStatus
+  externalReference   String?
+  exportedPayload     Json
+  requestedById       String
+  requestedBy         User              @relation("ExportRequestedBy", fields: [requestedById], references: [id], onDelete: Restrict)
+  completedAt         DateTime?
+  errorMessage        String?
+  createdAt           DateTime          @default(now())
+
+  @@index([documentId, createdAt])
+  @@index([destination, createdAt])
+}
+
+model AuditLog {
+  id         String    @id @default(cuid())
+  actorId    String
+  actor      User      @relation(fields: [actorId], references: [id], onDelete: Restrict)
+  documentId String?
+  document   Document? @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  action     String
+  metadata   Json
+  createdAt  DateTime  @default(now())
+
+  @@index([documentId, createdAt])
+  @@index([actorId, createdAt])
+}
