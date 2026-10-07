@@ -1,51 +1,88 @@
 # Request Lifecycle
 
-Request: Upload a new document
-1. `src/app/api/documents/route.ts` â€" `POST()` calls `requireApiSession("document:create")`, parses multipart input with `parseFormData()`, and delegates to `makeDocumentService().createDocument()`
-2. `src/lib/auth/guards.ts` â€" `requireApiSession()` resolves the cookie-backed session and enforces the `document:create` permission
-3. `src/lib/validation/documentSchemas.ts` â€" `uploadDocumentFormSchema` validates `title` and file type before business logic runs
-4. `src/services/documentService.ts` â€" `createDocument()` checks permission again, saves the uploaded file through `saveUploadedFile()`, inserts the document, and records an audit event
-5. `src/lib/storage/fileStorage.ts` â€" `saveUploadedFile()` writes the source file under `storage/uploads`
-6. `src/repositories/documentRepository.ts` â€" `createDocument()` inserts the `Document` row
-7. `src/repositories/auditLogRepository.ts` â€" `recordAuditLog()` writes `document.created`
-8. Returns `201` with `{ id, title, status }`
+Every API route follows the same envelope: success bodies are `{ data: ... }` (`src/lib/http/response.ts:16-22`), errors are `{ error: { code, message, details? } }` (`:24-64`). Status codes come from the error classes in `src/lib/errors.ts`: `AuthenticationError` 401, `AuthorizationError` 403, `NotFoundError` 404, `ConflictError` 409, `ValidationBoundaryError` 422. A `ZodError` is wrapped into a 422 with `error.flatten()` as details (`response.ts:25-37`). Anything else is logged with `console.error` and returned as `500 INTERNAL_SERVER_ERROR` (`:52-63`).
 
-Request: Queue extraction for a document
-1. `src/app/api/documents/[documentId]/jobs/route.ts` â€" `POST()` checks auth, parses JSON, and calls `makeExtractionJobService().requestExtraction()`
-2. `src/lib/auth/guards.ts` â€" `requireApiSession("document:request-extraction")` rejects unauthorized roles before the service runs
-3. `src/lib/validation/documentSchemas.ts` â€" `requestExtractionSchema.parse()` validates the extractor version payload
-4. `src/services/extractionJobService.ts` â€" `requestExtraction()` verifies the document exists, rejects duplicate open jobs, validates the status transition with `assertDocumentStatusTransition()`, and wraps the write operations in `db.$transaction()`
-5. `src/services/documentStatus.ts` â€" `assertDocumentStatusTransition()` allows `UPLOADED -> PROCESSING` and rejects invalid jumps
-6. `src/repositories/documentRepository.ts` â€" `updateDocumentStatus()` sets the document to `PROCESSING`
-7. `src/repositories/documentRepository.ts` â€" `createExtractionJob()` inserts a `QUEUED` job
-8. `src/repositories/auditLogRepository.ts` â€" `recordAuditLog()` writes `document.extraction_requested`
-9. Returns `201` with the queued job shape
+## Request: Upload a new document
 
-Request: Worker processes a queued extraction job
-1. `src/workers/runExtractionWorker.ts` â€" `runOnce()` calls `makeExtractionJobService().processNextQueuedJob()`
-2. `src/services/extractionJobService.ts` â€" `processNextQueuedJob()` reads the oldest queued job with `findQueuedJob()`
-3. `src/repositories/documentRepository.ts` â€" `markJobRunning()` claims the job with an optimistic `WHERE status = QUEUED` update
-4. `src/integrations/extraction/demoDocumentExtractor.ts` â€" `runDemoDocumentExtractor()` produces a structured invoice payload
-5. `src/repositories/documentRepository.ts` â€" `createExtractionVersion()` stores a new draft version
-6. `src/repositories/documentRepository.ts` â€" `markJobSucceeded()` marks the job complete
-7. `src/repositories/documentRepository.ts` â€" `updateDocumentStatus()` moves the document to `READY_FOR_REVIEW`
-8. `src/repositories/auditLogRepository.ts` â€" `recordAuditLog()` writes `document.extraction_completed`
-9. Returns a service result with `{ jobId, documentId, status: "SUCCEEDED" }`
+1. `src/app/api/documents/route.ts:30-41` â€” `POST()` calls `requireApiSession("document:create")` (`:32`), parses multipart input with `parseFormData()` (`:33`), and delegates to `makeDocumentService().createDocument()` (`:35`).
+2. `src/lib/auth/guards.ts:18-32` â€” `requireApiSession()` resolves the cookie-backed session and enforces `document:create` (ADMIN, OPS, REVIEWER).
+3. `src/lib/http/request.ts:23-29` â€” `parseFormData()` turns `request.formData()` into a plain object with `Object.fromEntries()` and runs `uploadDocumentFormSchema.parse()`.
+4. `src/lib/validation/documentSchemas.ts:63-73` â€” `title` must be 3â€“120 characters; `file` must be a non-empty `File` whose `type` is PDF, PNG, JPEG, or WEBP. The type is the client-declared MIME type; the bytes are not sniffed. There is no maximum size.
+5. `src/services/documentService.ts:51-80` â€” `createDocument()` re-checks the permission (`:52`), saves the file (`:54`), inserts the row (`:56-63`), and writes an audit event (`:65-73`).
+6. `src/lib/storage/fileStorage.ts:25-43` â€” `saveUploadedFile()` reads the whole upload into memory (`:30`), names it `<randomUUID><original extension>` (`:27-28`), and writes it under the upload root (`:35`). It returns a cwd-relative `storagePath` with forward slashes (`:39`).
+7. `src/repositories/documentRepository.ts:210-224` â€” `createDocument()` inserts the `Document` with status `UPLOADED`.
+8. `src/repositories/auditLogRepository.ts:15-27` â€” `recordAuditLog()` writes `document.created`.
+9. Returns `201` with `{ data: { id, title, status } }` (`documentService.ts:75-79`).
 
-Request: Reviewer approves a corrected version
-1. `src/app/api/documents/[documentId]/versions/route.ts` â€" `POST()` checks auth, validates the correction payload, and calls `makeExtractionReviewService().createCorrectedVersion()`
-2. `src/lib/auth/guards.ts` â€" `requireApiSession("document:review")` ensures only `ADMIN` or `REVIEWER` can continue
-3. `src/lib/validation/documentSchemas.ts` â€" `manualCorrectionSchema` validates the full structured payload and its total-vs-line-item refinement
-4. `src/services/extractionReviewService.ts` â€" `createCorrectedVersion()` resolves the base version, validates the document lifecycle transition, supersedes prior approved versions, creates the new approved version, and updates the document status
-5. `src/services/documentStatus.ts` â€" `assertDocumentStatusTransition()` allows `READY_FOR_REVIEW -> APPROVED`
-6. `src/repositories/documentRepository.ts` â€" `supersedeApprovedVersions()` prevents multiple simultaneous approved versions
-7. `src/repositories/documentRepository.ts` â€" `createExtractionVersion()` inserts the new manual version
-8. `src/repositories/documentRepository.ts` â€" `updateDocumentStatus()` moves the document to `APPROVED`
-9. Returns `201` with the created version
+Failure note: the file is written before the database insert and nothing deletes it if the insert or audit write fails, so failures leave orphan files on disk.
 
-Request: Unauthorized viewer attempts to queue extraction
-1. `src/app/api/documents/[documentId]/jobs/route.ts` â€" `POST()` calls `requireApiSession("document:request-extraction")`
-2. `src/lib/auth/guards.ts` â€" `requireApiSession()` resolves the session and calls `assertPermission()`
-3. `src/lib/auth/permissions.ts` â€" `assertPermission()` throws `AuthorizationError`
-4. `src/lib/http/response.ts` â€" `handleRouteError()` converts the error into a `403`
-5. Returns `403` with `{ error: { code: "FORBIDDEN", ... } }`
+## Request: Queue extraction for a document
+
+1. `src/app/api/documents/[documentId]/jobs/route.ts:18-36` â€” `POST()` guards (`:23`), awaits the async `params` (`:24`), parses JSON (`:25`), and calls `requestExtraction()` (`:27-30`).
+2. `src/lib/auth/guards.ts` â€” `requireApiSession("document:request-extraction")` rejects REVIEWER and VIEWER with 403 before the body is read.
+3. `src/lib/validation/documentSchemas.ts:81-83` â€” `requestExtractionSchema` defaults `extractorVersion` to `"demo-extractor-v1"`. An empty JSON object is valid; a missing or malformed body is not (see the 500 note below).
+4. `src/services/extractionJobService.ts:39-78` â€” `requestExtraction()`:
+   - re-checks permission (`:43`);
+   - loads the document unscoped (`:44`) â†’ 404 if missing (`:46-48`);
+   - rejects with 409 if a `QUEUED` or `RUNNING` job exists (`:50-52`);
+   - validates `current â†’ PROCESSING` (`:54`). This check can never fail: every status except `PROCESSING` lists `PROCESSING` as a target in `documentStatus.ts:15-22`, and `PROCESSING â†’ PROCESSING` hits the self-transition early return. The open-job check is the real guard; re-extraction is allowed from `APPROVED` and `EXPORTED` too;
+   - inside `db.$transaction` (`:56-65`) sets the document to `PROCESSING` and inserts a `QUEUED` job;
+   - after commit, writes `document.extraction_requested` (`:67-75`).
+5. Returns `201` with the raw Prisma `ExtractionJob` row.
+
+Race note: steps "open job?" and "transition legal?" happen before the transaction. Two simultaneous requests can both pass and create two `QUEUED` jobs.
+
+## Request: Worker processes a queued extraction job
+
+1. `src/workers/runExtractionWorker.ts:14-24` â€” `runOnce()` calls `processNextQueuedJob()`. The same method is reachable over HTTP at `POST /api/admin/worker/run-once` (`src/app/api/admin/worker/run-once/route.ts:16-26`, guarded by `worker:run`).
+2. `src/services/extractionJobService.ts:81` â€” `findQueuedJob()` returns the oldest `QUEUED` job with its document (`documentRepository.ts:270-279`).
+3. `:87` â€” `markJobRunning()` claims with `updateMany where { id, status: "QUEUED" }` (`documentRepository.ts:281-295`). If another worker won, `count` is 0 and the method returns `null` (`:90-92`). The losing worker does not try the next job; it waits for the next poll.
+4. `:95` â€” reads the latest version number outside any transaction.
+5. `:96-101` â€” `runDemoDocumentExtractor()` returns a fixed invoice payload (`src/integrations/extraction/demoDocumentExtractor.ts:26-70`). The payload is not run through `extractionPayloadSchema`.
+6. `:103-117` â€” one transaction: insert a `DRAFT`, `AUTOMATED` version numbered `latest + 1` with `schemaName: "invoice.v1"`, mark the job `SUCCEEDED`, set the document to `READY_FOR_REVIEW` (no transition check).
+7. `:119-127` â€” audit `document.extraction_completed`, attributed to the requesting user.
+8. Returns `{ jobId, documentId, status: "SUCCEEDED" }`.
+9. On any error (`:134-154`): one transaction marks the job `FAILED` and the document `FAILED`, an audit row `document.extraction_failed` is written, and the error is rethrown (`:153`). Through the admin route that rethrow becomes a `500` even though the failure was fully recorded. In continuous worker mode it ends the process (`runExtractionWorker.ts:40-43`).
+
+## Request: Reviewer approves a corrected version
+
+1. `src/app/api/documents/[documentId]/versions/route.ts:18-38` â€” `POST()` guards with `document:review` (`:23`), parses `manualCorrectionSchema` (`:25`), and calls `createCorrectedVersion()` (`:27-32`).
+2. `src/lib/validation/documentSchemas.ts:85-89` â€” `manualCorrectionSchema`: optional `baseVersionId`, `approve` defaulting to `true`, and a full `extractedData` payload.
+3. `documentSchemas.ts:28-61` â€” `extractionPayloadSchema` requires ISO dates, a 3-letter currency, at least one line item, confidence values in [0, 1], and (via `superRefine`, `:50-61`) a `totalAmount` within 0.01 of the line-item sum. It does not check `amount === quantity * unitPrice` per line.
+4. `src/services/extractionReviewService.ts:33-107` â€” `createCorrectedVersion()`:
+   - re-checks permission (`:42`), loads the document (`:43`) â†’ 404;
+   - loads the latest version (`:49`) â†’ 409 if there is none (`:51-53`);
+   - if `baseVersionId` is given, verifies it belongs to this document (`:57-65`) â†’ 404 otherwise;
+   - picks `nextStatus` = `APPROVED` or `READY_FOR_REVIEW` (`:67`) and validates the transition (`:68`);
+   - transaction (`:70-93`): when approving, supersede all currently `APPROVED` versions (`:71-73`); insert the new `MANUAL_CORRECTION` version numbered `latest + 1` (`:75-88`); update the document status (`:90`);
+   - after commit, audit `document.version_created` (`:95-104`).
+5. Returns `201` with the raw Prisma `ExtractionVersion` row.
+
+Edge cases worth knowing: approving while the document is `PROCESSING` (a job is queued) is rejected because `PROCESSING â†’ APPROVED` is not in the table. A non-approving correction (`approve: false`) on an `APPROVED` document is also rejected (`APPROVED â†’ READY_FOR_REVIEW` is not allowed), and it does not supersede anything, so the previous approval stays current.
+
+## Request: Export the latest approved version
+
+1. `src/app/api/documents/[documentId]/exports/route.ts:18-36` â€” guards with `document:export` (`:23`), parses `exportDocumentSchema` (`:25`; `destination` must be `ERP_JSON` or `DATA_WAREHOUSE_CSV`).
+2. `src/services/exportService.ts:33-92` â€” `exportLatestApprovedVersion()`: permission (`:40`), document (`:41-45`), latest `APPROVED` version (`:47`) â†’ 409 if none (`:49-51`), transition to `EXPORTED` (`:53`).
+3. `:55-62` â€” calls the adapter through `exportToDestination()` (`src/integrations/exports/exportFactory.ts:32-44`).
+4. `:64-79` â€” transaction: insert an `ExportRun` with status `SUCCEEDED` and the adapter payload; set the document to `EXPORTED`.
+5. `:81-89` â€” audit `document.exported`.
+6. Returns `201` with the raw `ExportRun`, including `exportedPayload`.
+
+## Request: Unauthorized viewer attempts to queue extraction
+
+1. `src/app/api/documents/[documentId]/jobs/route.ts:23` â€” `requireApiSession("document:request-extraction")`.
+2. `src/lib/auth/guards.ts:27-29` â€” calls `assertPermission()`.
+3. `src/lib/auth/permissions.ts:31-37` â€” throws `AuthorizationError("VIEWER cannot perform permission document:request-extraction")`.
+4. `src/lib/http/response.ts:39-50` â€” `handleRouteError()` maps it to `403`.
+5. Returns `403` with `{ error: { code: "FORBIDDEN", message: "VIEWER cannot perform permission document:request-extraction" } }`. The JSON body is never parsed, and the service is never constructed.
+
+## Cross-cutting: the 500 that should be a 400
+
+`parseJsonBody()` (`src/lib/http/request.ts:15-21`) calls `await request.json()` with no try/catch. A request with an empty or non-JSON body throws a `SyntaxError`, which is not a `ZodError` or `AppError`, so `handleRouteError()` logs it and returns 500. Every JSON route (`login`, `jobs`, `versions`, `exports`) has this behaviour. Wrapping the parse and throwing `ValidationBoundaryError` would turn it into a 422.
+
+## Exercises
+
+- **Goal:** Predict the status code for queueing extraction on a `READY_FOR_REVIEW` document with no open job. **Check:** `READY_FOR_REVIEW` lists `PROCESSING` in `documentStatus.ts:18`, so the request succeeds with 201 â€” re-extraction after a draft is allowed.
+- **Goal:** Predict what an ADMIN sees exporting an already-exported document. **Check:** `findLatestApprovedVersion()` still finds the approved version (export does not change version status), and `EXPORTED â†’ EXPORTED` passes the self-transition early return at `documentStatus.ts:28-30`, so a second `ExportRun` is created.
+- **Goal:** Find which response leaks internal field names. **Check:** `POST /api/documents/[id]/jobs`, `/versions`, and `/exports` return raw Prisma rows (`jsonCreated(job)`, `jsonCreated(version)`, `jsonCreated(result)`), unlike `POST /api/documents`, which returns a hand-picked `{ id, title, status }`.

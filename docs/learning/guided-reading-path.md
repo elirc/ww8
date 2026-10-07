@@ -1,92 +1,108 @@
-﻿# Guided Reading Path
+# Guided Reading Path
+
+Fifteen steps, ordered so each file only depends on files you have already read. Every step ends with an exercise whose **Check** is something you can confirm by reading the code — no running required.
 
 ## Step 1 - src/lib/types/domain.ts
-**Why read this:** It defines the shared language of the whole system before framework details show up.
-**What to look for:** The roles, document statuses, version statuses, and the typed extraction payload.
-**What to trace:** `src/lib/validation/documentSchemas.ts` and `src/lib/auth/permissions.ts` both depend on these types.
-**What a junior would likely miss:** If these shared types drift from the database schema in `prisma/schema.prisma`, the app becomes confusing fast.
+**Why read this:** It defines the shared vocabulary before any framework code appears.
+**What to look for:** The `as const` arrays for roles, statuses, and destinations (`:12-48`); the `DocumentExtractionPayload` shape (`:62-75`); and the DTOs `DocumentListItem`, `DocumentDetail` (`:84-138`).
+**What to trace:** `src/lib/validation/documentSchemas.ts:13-19` imports the arrays to build `z.enum(...)`; `src/lib/auth/permissions.ts:13` imports `UserRole` and `SessionUser`.
+**What a junior would likely miss:** These arrays duplicate the Prisma enums by hand. Nothing checks they match `prisma/schema.prisma`.
+**Exercise — Goal:** Confirm the duplication. **Check:** `documentStatuses` (`domain.ts:15-22`) lists the same six values, in the same order, as `enum DocumentStatus` in `prisma/schema.prisma`.
 
 ## Step 2 - prisma/schema.prisma
-**Why read this:** It shows the relational backbone of the product in one place.
-**What to look for:** How `Document`, `ExtractionJob`, `ExtractionVersion`, `ExportRun`, and `AuditLog` relate.
-**What to trace:** Compare the models here with `src/repositories/documentRepository.ts`.
-**What a junior would likely miss:** `ExtractionVersion` is the real source of truth for extracted data, not the `Document` row.
+**Why read this:** The relational backbone in one file.
+**What to look for:** The relations between `Document`, `ExtractionJob`, `ExtractionVersion`, `ExportRun`, and `AuditLog`; the self-relation `VersionLineage`; the `@@unique([documentId, versionNumber])`; and the mix of `Cascade`, `Restrict`, and `SetNull` delete rules.
+**What to trace:** Compare each model with the matching functions in `src/repositories/documentRepository.ts`.
+**What a junior would likely miss:** `ExtractionVersion` is the record of extracted data; `Document` holds only workflow state.
+**Exercise — Goal:** Find which user relation is nullable. **Check:** Only `ExtractionVersion.reviewedBy` is optional (`User?`) with `onDelete: SetNull`; every other user relation on `Document`, `ExtractionJob`, `ExtractionVersion`, `ExportRun`, and `AuditLog` is required with `onDelete: Restrict` (only `Session.user` cascades).
 
 ## Step 3 - src/lib/auth/permissions.ts
-**Why read this:** It is the RBAC control center for the whole app.
-**What to look for:** The `permissions` map and `assertPermission()` function.
-**What to trace:** Follow usage into `src/lib/auth/guards.ts` and then into the API routes.
-**What a junior would likely miss:** UI button visibility is not the security boundary; this file is.
+**Why read this:** The RBAC control center.
+**What to look for:** The `permissions` map (`:15-23`), `hasPermission()` (`:27-29`), `assertPermission()` (`:31-37`).
+**What to trace:** Usage in `src/lib/auth/guards.ts` and in each service's first line.
+**What a junior would likely miss:** UI button visibility is not the security boundary; this file is. Also: `VIEWER` is missing from `document:create`.
+**Exercise — Goal:** Count who can approve. **Check:** `document:review` lists exactly `ADMIN` and `REVIEWER` (`:19`); OPS can export but cannot approve.
 
 ## Step 4 - src/lib/auth/guards.ts
-**Why read this:** This is where route and page auth actually become enforceable.
-**What to look for:** `requireApiSession()` and `requirePageSession()`.
-**What to trace:** These call `src/services/authService.ts`, which calls `src/repositories/sessionRepository.ts`.
-**What a junior would likely miss:** The same auth source is reused across server pages and API routes, which avoids split-brain session logic.
+**Why read this:** Where page and route auth become enforceable.
+**What to look for:** `requireApiSession()` (`:18-32`) throws; `requirePageSession()` (`:34-48`) redirects.
+**What to trace:** Both call `makeAuthService().getSessionFromToken()` → `findActiveSessionByTokenHash()`.
+**What a junior would likely miss:** On pages, a permission failure throws instead of redirecting (`:43-45`).
+**Exercise — Goal:** Spot the duplicated logic. **Check:** Lines 19-21 and 35-37 are identical; the functions differ only in what happens when the session is missing.
 
 ## Step 5 - src/services/authService.ts
-**Why read this:** It shows a clean cookie-session flow without burying auth in a library abstraction.
-**What to look for:** `authenticate()`, `getSessionFromToken()`, and token hashing.
-**What to trace:** `src/app/api/auth/login/route.ts` calls in; `src/repositories/userRepository.ts` and `src/repositories/sessionRepository.ts` are called out.
-**What a junior would likely miss:** Raw session tokens are never stored in the database.
+**Why read this:** A complete cookie-session flow without a library.
+**What to look for:** `hashToken()` (`:24-26`), `authenticate()` (`:36-68`), `getSessionFromToken()` (`:70-87`), `logout()` (`:89-95`).
+**What to trace:** `src/app/api/auth/login/route.ts` calls in; `userRepository.ts` and `sessionRepository.ts` are called out.
+**What a junior would likely miss:** Raw tokens never reach the database. A database leak exposes only hashes.
+**Exercise — Goal:** Find the timing side channel. **Check:** The unknown-email branch (`:39-41`) returns before `compare()` runs at `:43`.
 
 ## Step 6 - src/lib/validation/documentSchemas.ts
-**Why read this:** This is the runtime validation boundary for the domain.
-**What to look for:** `extractionPayloadSchema` and the total-vs-line-item refinement.
-**What to trace:** `src/app/api/documents/route.ts`, `src/app/api/documents/[documentId]/versions/route.ts`, and `src/lib/validation/documentSchemas.test.ts`.
-**What a junior would likely miss:** Business-critical invariants can and should be enforced before services run.
+**Why read this:** The runtime validation boundary.
+**What to look for:** `extractionPayloadSchema` (`:28-61`) and its `superRefine` (`:50-61`); `uploadDocumentFormSchema` (`:63-73`); `manualCorrectionSchema` (`:85-89`).
+**What to trace:** `src/app/api/documents/route.ts:33`, `src/app/api/documents/[documentId]/versions/route.ts:25`, and `src/lib/validation/documentSchemas.test.ts`.
+**What a junior would likely miss:** Cross-field invariants belong in the schema. Also notice what is not checked: per-line `amount = quantity × unitPrice`, file size, and whether the currency is real.
+**Exercise — Goal:** Find dead schemas. **Check:** `createDocumentResponseSchema`, `sessionUserSchema`, `documentVersionSummarySchema`, and `sanityCheckEnumsSchema` (`:75-112`) are not imported anywhere under `src`.
 
 ## Step 7 - src/services/documentStatus.ts
-**Why read this:** It makes lifecycle transitions explicit and reviewable.
-**What to look for:** The `transitions` table and `assertDocumentStatusTransition()`.
-**What to trace:** `src/services/extractionJobService.ts`, `src/services/extractionReviewService.ts`, and `src/services/exportService.ts`.
-**What a junior would likely miss:** Status transitions are business rules, not just UI labels.
+**Why read this:** Lifecycle transitions as data.
+**What to look for:** The `transitions` table (`:15-22`) and the self-transition early return (`:28-30`).
+**What to trace:** `extractionJobService.ts:54`, `extractionReviewService.ts:68`, `exportService.ts:53`.
+**What a junior would likely miss:** The early return makes `EXPORTED → EXPORTED` legal, which is how repeat exports get through.
+**Exercise — Goal:** Prove the queue-time check is a no-op. **Check:** For each key in `transitions`, either the key is `PROCESSING` or its array contains `"PROCESSING"`.
 
 ## Step 8 - src/repositories/documentRepository.ts
-**Why read this:** It shows how query shape, ownership scoping, and lifecycle data are all kept out of the UI.
-**What to look for:** `buildDocumentWhereForScope()`, `findDocumentDetail()`, and the write helpers.
-**What to trace:** Called by `src/services/documentService.ts`, `src/services/extractionJobService.ts`, `src/services/extractionReviewService.ts`, and `src/services/exportService.ts`.
-**What a junior would likely miss:** The ownership filter for viewers must live at the query boundary, not in React.
+**Why read this:** Query shape, ownership scoping, and all lifecycle writes.
+**What to look for:** `buildDocumentWhereForScope()` (`:33-46`), `findDocumentDetail()` (`:122-208`), `markJobRunning()` (`:281-295`), `supersedeApprovedVersions()` (`:349-362`).
+**What to trace:** Called by all four document-related services.
+**What a junior would likely miss:** `findDocumentById()` (`:226-230`) is unscoped and is what the write services use.
+**Exercise — Goal:** Find the unbounded include. **Check:** In `listDocuments()`, `extractionJobs` has `take: 1` (`:107`) but `extractionVersions` (`:109-115`) has no `take`.
 
 ## Step 9 - src/services/documentService.ts
-**Why read this:** It is the cleanest example of service-layer orchestration in the repo.
-**What to look for:** `buildReadScope()`, `listDocumentsForActor()`, and `createDocument()`.
-**What to trace:** Called by `src/app/api/documents/route.ts`; calls `src/lib/storage/fileStorage.ts`, `src/repositories/documentRepository.ts`, and `src/repositories/auditLogRepository.ts`.
-**What a junior would likely miss:** The service decides scope, then the repository enforces it.
+**Why read this:** The simplest service.
+**What to look for:** `buildReadScope()` (`:26-31`), `listDocumentsForActor()` (`:35-38`), `createDocument()` (`:51-80`).
+**What to trace:** Called by `src/app/api/documents/route.ts` and `src/app/api/documents/[documentId]/route.ts`.
+**What a junior would likely miss:** The file is saved (`:54`) before the row is inserted (`:56`), with no cleanup on failure.
+**Exercise — Goal:** Find dead code. **Check:** `getDocumentOrThrow()` (`:82-90`) has no callers under `src`.
 
 ## Step 10 - src/services/extractionJobService.ts
-**Why read this:** It shows async workflow design and transaction-wrapped state changes.
-**What to look for:** `requestExtraction()` and `processNextQueuedJob()`.
-**What to trace:** Called by `src/app/api/documents/[documentId]/jobs/route.ts` and `src/workers/runExtractionWorker.ts`; calls `src/integrations/extraction/demoDocumentExtractor.ts`.
-**What a junior would likely miss:** The optimistic claim step is what keeps multiple workers from processing the same job.
+**Why read this:** Async workflow, an optimistic claim, and a failure branch.
+**What to look for:** `requestExtraction()` (`:39-78`) and `processNextQueuedJob()` (`:80-155`).
+**What to trace:** Called by the jobs route, the run-once route, and the worker; calls the extractor.
+**What a junior would likely miss:** The claim prevents double processing, but the open-job check in `requestExtraction()` is not atomic, so double queueing is still possible.
+**Exercise — Goal:** Find what happens to the error. **Check:** The `catch` block (`:134-154`) records failure, then `throw error;` at `:153`.
 
 ## Step 11 - src/services/extractionReviewService.ts
-**Why read this:** It handles the most important review-domain rule: version approval.
-**What to look for:** `createCorrectedVersion()` and the supersede-before-approve pattern.
-**What to trace:** Called by `src/app/api/documents/[documentId]/versions/route.ts`; calls `src/repositories/documentRepository.ts`.
-**What a junior would likely miss:** Approval is not just "save edited data"; it also changes document state and prior version status.
+**Why read this:** Approval semantics.
+**What to look for:** Base-version ownership check (`:57-65`) and supersede-before-insert inside one transaction (`:70-93`).
+**What to trace:** Called by the versions route.
+**What a junior would likely miss:** The new version is numbered from `latestVersion` read at `:49`, outside the transaction.
+**Exercise — Goal:** Confirm cross-document base versions are rejected. **Check:** `:60` compares `parentVersion.documentId !== document.id` and throws `NotFoundError`.
 
 ## Step 12 - src/services/exportService.ts
-**Why read this:** It demonstrates how to keep downstream integrations from leaking into the core domain.
-**What to look for:** The approved-version guard and `exportToDestination()`.
-**What to trace:** Called by `src/app/api/documents/[documentId]/exports/route.ts`; calls `src/integrations/exports/exportFactory.ts`.
-**What a junior would likely miss:** Exporting draft data is a real product bug, so the service blocks it centrally.
+**Why read this:** Keeping downstream integrations out of the core domain.
+**What to look for:** The approved-version guard (`:47-51`), the adapter call (`:55-62`), the transaction (`:64-79`).
+**What to trace:** Called by the exports route; calls `exportFactory.ts`.
+**What a junior would likely miss:** The side effect runs before the record is written, and the record always says `SUCCEEDED`.
+**Exercise — Goal:** Find the unused enum values. **Check:** No file under `src` writes `ExportRunStatus.PENDING` or `ExportRunStatus.FAILED`.
 
 ## Step 13 - src/hooks/useDocuments.ts
-**Why read this:** It shows the client-side contract with the REST API.
-**What to look for:** The query keys and mutation invalidation patterns.
-**What to trace:** Called by `src/components/documentDashboard.tsx`, `src/components/documentDetailClient.tsx`, and `src/components/reviewVersionForm.tsx`.
-**What a junior would likely miss:** Cache invalidation is part of correctness, not just a UI concern.
+**Why read this:** The client contract with the REST API.
+**What to look for:** Query keys (`:25`, `:32`) and `onSuccess` invalidations.
+**What to trace:** Called by `documentDashboard.tsx`, `documentDetailClient.tsx`, `reviewVersionForm.tsx`, `uploadDocumentForm.tsx`, and `logoutButton.tsx` (`useLogoutMutation()`).
+**What a junior would likely miss:** Invalidation is part of correctness; without it the detail page shows stale status after a mutation.
+**Exercise — Goal:** Find the copy-paste slip. **Check:** `useRunWorkerMutation()` invalidates `["documents"]` on both `:118` and `:119`.
 
 ## Step 14 - src/app/api/documents/[documentId]/jobs/route.ts
-**Why read this:** This is a compact example of the project's route-handler style.
-**What to look for:** The order of auth, validation, service call, and response formatting.
-**What to trace:** Compare it with `src/app/api/documents/[documentId]/jobs/route.test.ts`.
-**What a junior would likely miss:** Thin routes are easier to review and harder to accidentally overstuff with business logic.
+**Why read this:** A compact example of the route style.
+**What to look for:** guard (`:23`) → params (`:24`) → body (`:25`) → service (`:27-30`) → `jsonCreated` (`:32`) / `handleRouteError` (`:34`).
+**What to trace:** Compare with `src/app/api/documents/[documentId]/jobs/route.test.ts`.
+**What a junior would likely miss:** Guard-first ordering means unauthorized callers never trigger body parsing.
+**Exercise — Goal:** Predict the status for a POST with no body. **Check:** `parseJsonBody()` calls `request.json()` unguarded (`src/lib/http/request.ts:19`); the resulting `SyntaxError` is neither `ZodError` nor `AppError`, so `handleRouteError()` returns 500 (`response.ts:52-63`).
 
 ## Step 15 - src/workers/runExtractionWorker.ts
-**Why read this:** It closes the loop on the async workflow.
-**What to look for:** How the worker reuses `makeExtractionJobService()` instead of inventing a second processing path.
-**What to trace:** It calls `src/services/extractionJobService.ts`, which then calls repository and integration layers.
-**What a junior would likely miss:** Reuse between worker and API code is what keeps business logic consistent.
-
+**Why read this:** Closes the async loop.
+**What to look for:** `--once` handling (`:27-32`), the infinite loop (`:34-37`), the top-level catch (`:40-43`).
+**What to trace:** Calls `src/services/extractionJobService.ts`.
+**What a junior would likely miss:** One thrown error from `runOnce()` exits the whole worker.
+**Exercise — Goal:** Make the loop survive failures. **Check:** Your change wraps the `await runOnce()` at `:35` in try/catch (logging the error) so the `setTimeout` at `:36` still runs.
